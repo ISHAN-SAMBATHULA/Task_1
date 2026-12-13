@@ -15,7 +15,7 @@ class Settings:
     # --- Gemini ---
     api_key: str = ""
     embed_model: str = "gemini-embedding-001"
-    gen_model: str = "gemini-2.5-flash"
+    gen_model: str = "gemini-3.5-flash"
     embed_dim: int = 768
     embed_batch_size: int = 32
     embed_min_interval: float = 0.7  # seconds between embedding calls (free-tier friendly)

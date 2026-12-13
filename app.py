@@ -100,7 +100,7 @@ with st.sidebar:
             )
             or BASE.api_key
         )
-        flash_presets = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "Custom..."]
+        flash_presets = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "Custom..."]
         default_preset_idx = flash_presets.index(BASE.gen_model) if BASE.gen_model in flash_presets[:2] else 2
         preset_choice = st.selectbox("Generation model", flash_presets, index=default_preset_idx)
         if preset_choice == "Custom...":
@@ -432,7 +432,7 @@ if mode == "💬 Chat":
                 st.error(f"Request failed: {e}")
                 st.caption(
                     "On free tiers this is often a rate limit (429). Wait a minute, or try "
-                    "`gemini-2.5-flash-lite` or another configured provider."
+                    "`gemini-3.5-flash-lite` or another configured provider."
                 )
 
 else:

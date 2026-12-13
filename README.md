@@ -8,7 +8,7 @@ A local-first Retrieval-Augmented Generation (RAG) data ingestion and hybrid ret
 | **Chunking Lab** | Offline strategy comparison & chunk inspection in CLI (`--compare`, `--dry-run`) and Streamlit UI with zero API keys |
 | **Vector DB** | **FAISS** (`IndexIDMap2` + `IndexFlatIP`, cosine) saved to disk, with **SQLite** holding chunks, strategy metadata, and raw vectors (auto-rebuilds FAISS if lost) |
 | **Retrieval** | **Hybrid**: dense (`gemini-embedding-001` or OpenAI-compatible embeddings + FAISS) + sparse (**BM25**), fused with **RRF** or weighted min-max |
-| **Generation** | Gemini Flash (`gemini-2.5-flash`, `gemini-2.5-flash-lite`) or Spark / OpenAI-compatible endpoints (streaming), grounded answers with `[n]` citations |
+| **Generation** | Gemini Flash (`gemini-3.5-flash`, `gemini-3.5-flash-lite`) or Spark / OpenAI-compatible endpoints (streaming), grounded answers with `[n]` citations |
 | **Frontend** | Streamlit: provider & model configuration, strategy-aware ingestion, document management, Chat, and offline Chunking Lab |
 
 ## Architecture
@@ -140,7 +140,7 @@ Existing `chunks.db` databases without `chunk_strategy` / `chunk_params` columns
 |---|---|---|
 | `LLM_PROVIDER` | `gemini` | `gemini`, `spark`, or `openai_compatible` |
 | `GEMINI_API_KEY` | – | Required for Gemini generation/embeddings (or fallback embeddings with Spark) |
-| `GEMINI_GEN_MODEL` | `gemini-2.5-flash` | e.g. `gemini-2.5-flash`, `gemini-2.5-flash-lite` |
+| `GEMINI_GEN_MODEL` | `gemini-3.5-flash` | e.g. `gemini-3.5-flash`, `gemini-3.5-flash-lite` |
 | `GEMINI_EMBED_MODEL` | `gemini-embedding-001` | Gemini embedding model |
 | `SPARK_API_KEY` | – | Optional Spark / OpenAI-compatible API key (`OPENAI_API_KEY` fallback) |
 | `SPARK_BASE_URL` | `https://spark-api-open.xf-yun.com/v1` | OpenAI-compatible base URL (`OPENAI_BASE_URL` fallback) |
@@ -171,7 +171,7 @@ pytest
 
 | Problem | Fix |
 |---|---|
-| `429 RESOURCE_EXHAUSTED` persists | Switch to `gemini-2.5-flash-lite`, use a 1-pass chunker (`recursive`/`markdown`), or wait for quota reset. |
+| `429 RESOURCE_EXHAUSTED` persists | Switch to `gemini-3.5-flash-lite`, use a 1-pass chunker (`recursive`/`markdown`), or wait for quota reset. |
 | `404 model not found` | Set `GEMINI_GEN_MODEL` / `SPARK_MODEL` to a currently available model ID. |
 | "Existing index was built with EMBED_DIM=…" | Match `EMBED_DIM` to the old value, or delete `data/index/` and re-ingest. |
 | PDF yields "empty" | It is likely a scanned image PDF – run OCR first (e.g. `ocrmypdf`). |

@@ -364,7 +364,7 @@ def test_settings_from_env_and_key_helpers():
     with patch.dict(os.environ, empty_env, clear=True):
         s_def = Settings.from_env()
         assert s_def.llm_provider == "gemini"
-        assert s_def.gen_model == "gemini-2.5-flash"
+        assert s_def.gen_model == "gemini-3.5-flash"
         assert s_def.chunk_strategy == "semantic"
         assert s_def.chunk_size == 1000
         assert s_def.chunk_overlap == 200
@@ -377,7 +377,7 @@ def test_settings_from_env_and_key_helpers():
     spark_env = dict(
         base_env,
         GEMINI_API_KEY="gem-key",
-        GEMINI_GEN_MODEL="gemini-2.5-flash-lite",
+        GEMINI_GEN_MODEL="gemini-3.5-flash-lite",
         LLM_PROVIDER="  Spark ",
         SPARK_API_KEY="sp-key",
         SPARK_BASE_URL="https://spark.example.com/v1",
@@ -392,7 +392,7 @@ def test_settings_from_env_and_key_helpers():
     with patch.dict(os.environ, spark_env, clear=True):
         s_sp = Settings.from_env()
         assert s_sp.llm_provider == "spark"
-        assert s_sp.gen_model == "gemini-2.5-flash-lite"
+        assert s_sp.gen_model == "gemini-3.5-flash-lite"
         assert s_sp.spark_api_key == "sp-key"
         assert s_sp.spark_base_url == "https://spark.example.com/v1"
         assert s_sp.spark_model == "4.0Ultra"
