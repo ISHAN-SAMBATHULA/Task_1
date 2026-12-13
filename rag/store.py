@@ -106,7 +106,8 @@ class VectorStore:
     def _load_or_rebuild(self) -> faiss.Index:
         if self.index_path.exists():
             try:
-                idx = faiss.read_index(str(self.index_path))
+                raw = np.frombuffer(self.index_path.read_bytes(), dtype=np.uint8)
+                idx = faiss.deserialize_index(raw)
                 if idx.d == self.dim and idx.ntotal == self._count():
                     return idx
             except Exception:
@@ -127,7 +128,9 @@ class VectorStore:
 
     def _save(self) -> None:
         tmp = self.index_path.with_suffix(".tmp")
-        faiss.write_index(self.index, str(tmp))
+        # Serialize in memory so Python handles Unicode/non-ASCII Windows paths safely.
+        buf = faiss.serialize_index(self.index)
+        tmp.write_bytes(buf.tobytes())
         os.replace(tmp, self.index_path)  # atomic swap -> never a half-written index
 
     def reload(self) -> None:

@@ -725,6 +725,26 @@ def test_openai_compatible_retries_errors_and_gemini_fallback():
     assert mock_gem_inst.embed.call_count == 2
 
 
+def test_unicode_index_path_persistence():
+    with tempfile.TemporaryDirectory() as d:
+        s = make_settings(Path(d) / "ドキュメント")
+        client = FakeClient()
+        store = VectorStore(s.index_dir, DIM)
+        store2 = None
+        try:
+            ing = IngestionPipeline(store, client, s)
+            res = ing.ingest_path(SAMPLE_MD, strategy="markdown")
+            assert res.status == "ingested" and res.n_chunks >= 2
+            store2 = VectorStore(s.index_dir, DIM)
+            assert store2.stats() == store.stats()
+            hits = RAGPipeline(store2, client, s).retrieve("Reciprocal Rank Fusion", top_k=3)
+            assert hits
+        finally:
+            if store2 is not None:
+                store2.close()
+            store.close()
+
+
 if __name__ == "__main__":
     tests = [fn for name, fn in list(globals().items()) if name.startswith("test_") and callable(fn)]
     for test_fn in tests:
