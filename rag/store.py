@@ -12,13 +12,16 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import faiss
 import numpy as np
+
+_SQLITE_BIND_LIMIT = 900
 
 
 @dataclass
@@ -33,11 +36,15 @@ class Chunk:
 
 class VectorStore:
     def __init__(self, index_dir: Path, dim: int):
+        if dim <= 0:
+            raise ValueError(f"dim must be > 0, got {dim}")
         self.dir = Path(index_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.dim = dim
         self.index_path = self.dir / "faiss.index"
         self.lock = threading.RLock()
+        self._batch_depth = 0
+        self._dirty = False
         self.conn = sqlite3.connect(self.dir / "chunks.db", check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._init_db()
@@ -128,10 +135,31 @@ class VectorStore:
 
     def _save(self) -> None:
         tmp = self.index_path.with_suffix(".tmp")
-        # Serialize in memory so Python handles Unicode/non-ASCII Windows paths safely.
+        # Serialize in memory via memoryview so Python handles Unicode paths with zero copy.
         buf = faiss.serialize_index(self.index)
-        tmp.write_bytes(buf.tobytes())
+        with open(tmp, "wb") as f:
+            f.write(memoryview(buf))
         os.replace(tmp, self.index_path)  # atomic swap -> never a half-written index
+        self._dirty = False
+
+    def _save_if_needed(self) -> None:
+        if self._batch_depth > 0:
+            self._dirty = True
+        else:
+            self._save()
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """Defer FAISS disk serialization until the outermost batch completes."""
+        with self.lock:
+            self._batch_depth += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._batch_depth -= 1
+                if self._batch_depth == 0 and self._dirty:
+                    self._save()
 
     def reload(self) -> None:
         """Re-sync from disk (e.g. after ingesting via CLI in another process)."""
@@ -139,6 +167,16 @@ class VectorStore:
             self.index = self._load_or_rebuild()
 
     # ------------------------------------------------------------------ writes
+    def _delete_document_records(self, name: str) -> bool:
+        row = self.conn.execute("SELECT doc_id FROM documents WHERE name=?", (name,)).fetchone()
+        if row is None:
+            return False
+        ids = [r[0] for r in self.conn.execute("SELECT id FROM chunks WHERE doc_id=?", (row["doc_id"],))]
+        if ids:
+            self.index.remove_ids(np.asarray(ids, dtype=np.int64))
+        self.conn.execute("DELETE FROM documents WHERE doc_id=?", (row["doc_id"],))
+        return True
+
     def add_document(
         self,
         name: str,
@@ -154,7 +192,7 @@ class VectorStore:
         embeddings = np.ascontiguousarray(embeddings, dtype=np.float32)
         params_json = json.dumps(chunk_params or {}, sort_keys=True)
         with self.lock:
-            self.delete_document(name)
+            self._delete_document_records(name)
             cur = self.conn.cursor()
             cur.execute(
                 "INSERT INTO documents(name, sha256, n_chunks, created_at, chunk_strategy, chunk_params) "
@@ -169,35 +207,41 @@ class VectorStore:
                 ),
             )
             doc_id = cur.lastrowid
-            ids = []
-            for p, emb in zip(pieces, embeddings):
-                cur.execute(
-                    "INSERT INTO chunks(doc_id, chunk_idx, page, text, embedding) VALUES(?,?,?,?,?)",
-                    (doc_id, p["chunk_idx"], p.get("page"), p["text"], emb.tobytes()),
-                )
-                ids.append(cur.lastrowid)
+            rows_to_insert = [
+                (doc_id, p["chunk_idx"], p.get("page"), p["text"], emb.tobytes())
+                for p, emb in zip(pieces, embeddings)
+            ]
+            cur.executemany(
+                "INSERT INTO chunks(doc_id, chunk_idx, page, text, embedding) VALUES(?,?,?,?,?)",
+                rows_to_insert,
+            )
+            ids = [
+                r[0]
+                for r in cur.execute("SELECT id FROM chunks WHERE doc_id=? ORDER BY id", (doc_id,)).fetchall()
+            ]
             self.conn.commit()
-            self.index.add_with_ids(embeddings, np.asarray(ids, dtype=np.int64))
-            self._save()
+            if ids:
+                self.index.add_with_ids(embeddings, np.asarray(ids, dtype=np.int64))
+            self._save_if_needed()
             return doc_id
 
     def delete_document(self, name: str) -> bool:
         with self.lock:
-            row = self.conn.execute("SELECT doc_id FROM documents WHERE name=?", (name,)).fetchone()
-            if row is None:
+            deleted = self._delete_document_records(name)
+            if not deleted:
                 return False
-            ids = [r[0] for r in self.conn.execute("SELECT id FROM chunks WHERE doc_id=?", (row["doc_id"],))]
-            if ids:
-                self.index.remove_ids(np.asarray(ids, dtype=np.int64))
-            self.conn.execute("DELETE FROM documents WHERE doc_id=?", (row["doc_id"],))
             self.conn.commit()
-            self._save()
+            self._save_if_needed()
             return True
 
     # ------------------------------------------------------------------ reads
+    def vector_count(self) -> int:
+        with self.lock:
+            return int(self.index.ntotal)
+
     def search(self, qvec: np.ndarray, k: int) -> list[tuple[int, float]]:
         with self.lock:
-            if self.index.ntotal == 0:
+            if self.index.ntotal == 0 or k <= 0:
                 return []
             q = np.ascontiguousarray(qvec.reshape(1, -1), dtype=np.float32)
             scores, ids = self.index.search(q, min(k, self.index.ntotal))
@@ -206,14 +250,20 @@ class VectorStore:
     def get_chunks(self, ids: list[int]) -> dict[int, Chunk]:
         if not ids:
             return {}
+        clean_ids = [int(i) for i in ids]
+        out: dict[int, Chunk] = {}
         with self.lock:
-            q = ",".join("?" * len(ids))
-            rows = self.conn.execute(
-                f"""SELECT c.id, c.doc_id, d.name, c.chunk_idx, c.page, c.text
-                    FROM chunks c JOIN documents d ON d.doc_id = c.doc_id WHERE c.id IN ({q})""",
-                ids,
-            ).fetchall()
-        return {r["id"]: Chunk(r["id"], r["doc_id"], r["name"], r["chunk_idx"], r["page"], r["text"]) for r in rows}
+            for start in range(0, len(clean_ids), _SQLITE_BIND_LIMIT):
+                batch_ids = clean_ids[start : start + _SQLITE_BIND_LIMIT]
+                q = ",".join("?" * len(batch_ids))
+                rows = self.conn.execute(
+                    f"""SELECT c.id, c.doc_id, d.name, c.chunk_idx, c.page, c.text
+                        FROM chunks c JOIN documents d ON d.doc_id = c.doc_id WHERE c.id IN ({q})""",
+                    batch_ids,
+                ).fetchall()
+                for r in rows:
+                    out[r["id"]] = Chunk(r["id"], r["doc_id"], r["name"], r["chunk_idx"], r["page"], r["text"])
+        return out
 
     def all_texts(self) -> list[tuple[int, str]]:
         with self.lock:

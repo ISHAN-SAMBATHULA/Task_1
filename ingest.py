@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Optional
@@ -175,37 +176,43 @@ def main() -> int:
     client = _create_embed_client(s) if needs_client else None
     store: Optional[VectorStore] = None if args.dry_run else VectorStore(s.index_dir, s.embed_dim)
 
-    pipeline = IngestionPipeline(store, client, s)
-    for f in files:
-        last = {"stage": ""}
+    try:
+        pipeline = IngestionPipeline(store, client, s)
+        batch_ctx = store.batch() if store is not None else nullcontext()
+        with batch_ctx:
+            for f in files:
+                last = {"stage": ""}
 
-        def progress(stage: str, frac: float) -> None:
-            if stage != last["stage"]:
-                last["stage"] = stage
-                print(f"   {frac * 100:5.1f}%  {stage}", flush=True)
+                def progress(stage: str, frac: float) -> None:
+                    if stage != last["stage"]:
+                        last["stage"] = stage
+                        print(f"   {frac * 100:5.1f}%  {stage}", flush=True)
 
-        print(f"-> {f}")
-        try:
-            res = pipeline.ingest_path(
-                f,
-                force=args.force,
-                progress=progress,
-                strategy=active_strategy,
-                dry_run=args.dry_run,
-                **overrides,
-            )
-            print(f"   {res.status}: {res.n_chunks} chunks [{res.strategy}]")
-            if args.dry_run and res.chunks:
-                lengths = [len(c) for c in res.chunks]
-                print(
-                    f"   summary: total={sum(lengths)} chars  min={min(lengths)}  "
-                    f"max={max(lengths)}  avg={sum(lengths) / len(lengths):.1f}"
-                )
-        except Exception as e:  # keep going on bad files
-            print(f"   ERROR: {e}")
+                print(f"-> {f}")
+                try:
+                    res = pipeline.ingest_path(
+                        f,
+                        force=args.force,
+                        progress=progress,
+                        strategy=active_strategy,
+                        dry_run=args.dry_run,
+                        **overrides,
+                    )
+                    print(f"   {res.status}: {res.n_chunks} chunks [{res.strategy}]")
+                    if args.dry_run and res.chunks:
+                        lengths = [len(c) for c in res.chunks]
+                        print(
+                            f"   summary: total={sum(lengths)} chars  min={min(lengths)}  "
+                            f"max={max(lengths)}  avg={sum(lengths) / len(lengths):.1f}"
+                        )
+                except Exception as e:  # keep going on bad files
+                    print(f"   ERROR: {e}")
 
-    if store is not None:
-        print(store.stats())
+        if store is not None:
+            print(store.stats())
+    finally:
+        if store is not None:
+            store.close()
     return 0
 
 

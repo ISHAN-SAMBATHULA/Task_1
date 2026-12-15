@@ -50,6 +50,7 @@ class HybridRetriever:
         self.store, self.client, self.s = store, client, settings
         self._bm25: Optional[BM25Okapi] = None
         self._bm25_ids: list[int] = []
+        self._token_cache: dict[int, list[str]] = {}
         self._sig: Optional[tuple[int, int]] = None
         self._lock = threading.Lock()
 
@@ -60,21 +61,37 @@ class HybridRetriever:
             if sig == self._sig:
                 return
             rows = self.store.all_texts()
-            self._bm25_ids = [r[0] for r in rows]
-            self._bm25 = BM25Okapi([tokenize(t) or ["_"] for _, t in rows]) if rows else None
+            live_ids = {cid for cid, _ in rows}
+            # Prune deleted chunk IDs and tokenize only newly added chunks.
+            self._token_cache = {cid: toks for cid, toks in self._token_cache.items() if cid in live_ids}
+            corpus: list[list[str]] = []
+            self._bm25_ids = []
+            for cid, text in rows:
+                toks = self._token_cache.get(cid)
+                if toks is None:
+                    toks = tokenize(text) or ["_"]
+                    self._token_cache[cid] = toks
+                self._bm25_ids.append(cid)
+                corpus.append(toks)
+            self._bm25 = BM25Okapi(corpus) if corpus else None
             self._sig = sig
 
     def _sparse(self, query: str, k: int) -> list[tuple[int, float]]:
         self._ensure_bm25()
         tokens = tokenize(query)
-        if self._bm25 is None or not tokens:
+        if self._bm25 is None or not tokens or k <= 0:
             return []
         scores = self._bm25.get_scores(tokens)
-        order = np.argsort(-scores)[:k]
+        n = len(scores)
+        if n > k:
+            top_idx = np.argpartition(-scores, k - 1)[:k]
+            order = top_idx[np.argsort(-scores[top_idx])]
+        else:
+            order = np.argsort(-scores)
         return [(self._bm25_ids[i], float(scores[i])) for i in order if scores[i] > 0]
 
     def _dense(self, query: str, k: int) -> list[tuple[int, float]]:
-        if self.store.stats()["vectors"] == 0:
+        if self.store.vector_count() == 0:
             return []
         qvec = self.client.embed([query], "RETRIEVAL_QUERY")[0]
         return self.store.search(qvec, k)

@@ -9,8 +9,8 @@ import streamlit as st
 
 from rag.chunking import STRATEGY_DESCRIPTIONS, compare_strategies
 from rag.config import Settings
-from rag.gemini_client import create_client
-from rag.loaders import SUPPORTED_EXTENSIONS
+from rag.gemini_client import create_client, redact_secrets
+from rag.loaders import SUPPORTED_EXTENSIONS, safe_resolve_under, sanitize_filename
 from rag.pipeline import IngestionPipeline, RAGPipeline
 from rag.store import VectorStore
 
@@ -314,29 +314,37 @@ with st.sidebar:
 
         force = st.checkbox("Force re-ingest unchanged files", False)
 
-    can_ingest = bool(files and cfg.has_embedding_key() and embed_client is not None)
-    if st.button("Ingest", type="primary", disabled=not can_ingest, use_container_width=True):
+    if st.button("Ingest", type="primary", disabled=not (files and cfg.has_embedding_key() and embed_client is not None), use_container_width=True):
         ingestor = IngestionPipeline(store, embed_client, ingest_cfg)
         BASE.uploads_dir.mkdir(parents=True, exist_ok=True)
         bar = st.progress(0.0)
         log = []
-        for f in files:
-            dest = BASE.uploads_dir / Path(f.name).name
-            dest.write_bytes(f.getbuffer())
-            try:
-                res = ingestor.ingest_path(
-                    dest,
-                    force=force,
-                    strategy=strategy,
-                    progress=lambda stage, frac, n=f.name: bar.progress(
-                        min(max(frac, 0.0), 1.0), text=f"{n}: {stage}"
-                    ),
-                    **ingest_overrides,
-                )
-                icon = "✅" if res.status == "ingested" else "⏭️"
-                log.append(f"{icon} {res.name}: {res.status} ({res.n_chunks} chunks, {res.strategy})")
-            except Exception as e:
-                log.append(f"❌ {f.name}: {e}")
+        with store.batch():
+            for f in files:
+                try:
+                    file_size = getattr(f, "size", None)
+                    if file_size is not None and file_size > BASE.max_file_bytes:
+                        raise ValueError(
+                            f"File exceeds max_file_bytes ({BASE.max_file_bytes} bytes)."
+                        )
+                    safe_name = sanitize_filename(f.name)
+                    dest = safe_resolve_under(BASE.uploads_dir, safe_name)
+                    dest.write_bytes(f.getbuffer())
+                    res = ingestor.ingest_path(
+                        dest,
+                        name=safe_name,
+                        force=force,
+                        strategy=strategy,
+                        progress=lambda stage, frac, n=safe_name: bar.progress(
+                            min(max(frac, 0.0), 1.0), text=f"{n}: {stage}"
+                        ),
+                        **ingest_overrides,
+                    )
+                    icon = "✅" if res.status == "ingested" else "⏭️"
+                    log.append(f"{icon} {res.name}: {res.status} ({res.n_chunks} chunks, {res.strategy})")
+                except Exception as e:
+                    safe_err = redact_secrets(str(e), api_key, spark_api_key)
+                    log.append(f"❌ {f.name}: {safe_err}")
         ss.ingest_log = log
         ss.uploader_key += 1
         st.rerun()
@@ -353,13 +361,13 @@ with st.sidebar:
     for d in store.list_documents():
         strat_tag = d.get("chunk_strategy", "semantic")
         c1, c2 = st.columns([5, 1])
-        c1.markdown(
-            f"**{d['name']}**  \n<small>{d['n_chunks']} chunks · <code>{strat_tag}</code></small>",
-            unsafe_allow_html=True,
-        )
+        c1.markdown(f"**{d['name']}**  \n`{d['n_chunks']} chunks` · `{strat_tag}`")
         if c2.button("🗑", key=f"del_{d['doc_id']}", help="Delete from index"):
             store.delete_document(d["name"])
-            (BASE.uploads_dir / d["name"]).unlink(missing_ok=True)
+            try:
+                safe_resolve_under(BASE.uploads_dir, d["name"]).unlink(missing_ok=True)
+            except ValueError:
+                pass
             st.rerun()
     if st.button("↻ Reload index from disk", use_container_width=True):
         store.reload()
@@ -429,7 +437,7 @@ if mode == "💬 Chat":
                     render_sources(sources)
                 ss.messages.append({"role": "assistant", "content": answer, "sources": sources})
             except Exception as e:
-                st.error(f"Request failed: {e}")
+                st.error(f"Request failed: {redact_secrets(str(e), api_key, spark_api_key)}")
                 st.caption(
                     "On free tiers this is often a rate limit (429). Wait a minute, or try "
                     "`gemini-3.5-flash-lite` or another configured provider."
@@ -518,13 +526,18 @@ else:
         )
         if lab_file is not None:
             try:
+                file_size = getattr(lab_file, "size", None)
+                if file_size is not None and file_size > BASE.max_file_bytes:
+                    raise ValueError(
+                        f"File exceeds max_file_bytes ({BASE.max_file_bytes} bytes)."
+                    )
                 with tempfile.TemporaryDirectory() as tmp_dir:
-                    tmp_path = Path(tmp_dir) / Path(lab_file.name).name
+                    tmp_path = safe_resolve_under(Path(tmp_dir), lab_file.name)
                     tmp_path.write_bytes(lab_file.getbuffer())
                     lab_pipeline = IngestionPipeline(None, embed_client if include_semantic else None, cfg)
                     lab_results = lab_pipeline.compare_path(tmp_path, strategies=lab_strategies, **lab_overrides)
             except Exception as e:
-                lab_error = str(e)
+                lab_error = redact_secrets(str(e), api_key, spark_api_key)
         else:
             st.info("Upload a file above to preview and compare chunking strategies.")
     else:

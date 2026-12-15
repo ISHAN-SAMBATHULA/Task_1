@@ -27,7 +27,10 @@ from rag.gemini_client import (  # noqa: E402
     OpenAICompatibleClient,
     SparkClient,
     create_client,
+    redact_secrets,
+    validate_base_url,
 )
+from rag.loaders import load_file, safe_resolve_under, sanitize_filename  # noqa: E402
 from rag.pipeline import IngestionPipeline, RAGPipeline  # noqa: E402
 from rag.store import VectorStore  # noqa: E402
 
@@ -742,6 +745,99 @@ def test_unicode_index_path_persistence():
         finally:
             if store2 is not None:
                 store2.close()
+            store.close()
+
+
+def test_security_url_validation_redaction_and_response_cap():
+    for bad_url in (
+        "https://user:pass@api.example.com/v1",
+        "http://127.0.0.1:11434/v1",
+        "http://localhost:8000/v1",
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.5/v1",
+        "http://metadata.google.internal/v1",
+    ):
+        _assert_raises(ValueError, validate_base_url, bad_url, allow_private=False)
+
+    assert validate_base_url("http://127.0.0.1:11434/v1", allow_private=True) == "http://127.0.0.1:11434/v1"
+    assert validate_base_url("https://api.example.com/v1/", allow_private=False) == "https://api.example.com/v1"
+
+    msg = "Failed Bearer super-secret-tok with AIzaSyDummyKey12345678901234567890 and custom-secret-key"
+    redacted = redact_secrets(msg, "custom-secret-key")
+    assert "super-secret-tok" not in redacted
+    assert "AIzaSyDummyKey" not in redacted
+    assert "custom-secret-key" not in redacted
+    assert "[REDACTED]" in redacted
+
+    s = Settings(
+        llm_provider="spark",
+        spark_api_key="sp-key",
+        spark_base_url="https://mock.spark.local/v1",
+        max_response_bytes=16,
+        max_retries=1,
+    )
+    client = OpenAICompatibleClient(s)
+    oversized = b'{"choices": [{"message": {"content": "this payload exceeds sixteen bytes"}}]}'
+    with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(body=oversized, content_type="application/json")):
+        _assert_raises(ValueError, client.generate, "Hi")
+
+
+def test_security_filename_sanitization_and_file_size_limit():
+    with tempfile.TemporaryDirectory() as d:
+        base = Path(d) / "uploads"
+        base.mkdir()
+        resolved = safe_resolve_under(base, "../../etc/passwd\x00.txt")
+        assert resolved.parent == base.resolve()
+        assert resolved.name == "passwd_.txt"
+        assert sanitize_filename("..\\..\\evil.md") == "evil.md"
+        _assert_raises(ValueError, sanitize_filename, "..")
+
+        big = Path(d) / "big.txt"
+        big.write_text("x" * 100, encoding="utf-8")
+        _assert_raises(ValueError, load_file, big, max_file_bytes=50)
+
+
+def test_performance_store_batching_bind_limit_and_bm25_cache():
+    with tempfile.TemporaryDirectory() as d:
+        s = replace(make_settings(Path(d)), chunk_size=200, chunk_overlap=20)
+        client = FakeClient()
+        docs = []
+        for idx in range(3):
+            p = Path(d) / f"doc_{idx}.md"
+            p.write_text(f"# Doc {idx}\nAlpha topic {idx} with unique keyword kw_{idx}.", encoding="utf-8")
+            docs.append(p)
+
+        store = VectorStore(s.index_dir, DIM)
+        try:
+            ing = IngestionPipeline(store, client, s)
+            with patch.object(store, "_save", wraps=store._save) as spy_save:
+                results = ing.ingest_paths(docs, strategy="fixed")
+            assert len(results) == 3 and all(r.status == "ingested" for r in results)
+            assert spy_save.call_count == 1  # saved once for the whole batch
+
+            # Large get_chunks(>900 ids) succeeds beyond SQLite's 999 bind-parameter limit
+            many_pieces = [{"text": f"chunk {i}", "page": None, "chunk_idx": i} for i in range(950)]
+            many_vecs = np.ones((950, DIM), dtype=np.float32) / np.sqrt(DIM)
+            store.add_document("bulk.txt", "bulksha", many_pieces, many_vecs, chunk_strategy="fixed")
+            all_ids = [cid for cid, _ in store.all_texts()]
+            assert len(all_ids) > 950
+            fetched = store.get_chunks(all_ids)
+            assert len(fetched) == len(all_ids)
+
+            # Incremental BM25 token cache: adding a new doc only tokenizes new chunks
+            rag = RAGPipeline(store, client, s)
+            hits1 = rag.retrieve("unique keyword kw_0", top_k=2, alpha=0.0)
+            assert hits1 and "kw_0" in hits1[0].chunk.text
+
+            extra = Path(d) / "doc_extra.md"
+            extra.write_text("Extra document about zephyrus retrieval.", encoding="utf-8")
+            with patch("rag.retrieval.tokenize", wraps=rag.retriever._ensure_bm25.__globals__["tokenize"]) as spy_tok:
+                ing.ingest_path(extra, strategy="fixed")
+                hits2 = rag.retrieve("zephyrus", top_k=2, alpha=0.0)
+            assert hits2 and "zephyrus" in hits2[0].chunk.text
+            # 1 call for the 1 new chunk + 1 call for the query = 2 (not 950+!)
+            assert spy_tok.call_count <= 3
+        finally:
             store.close()
 
 

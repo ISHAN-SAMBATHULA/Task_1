@@ -1,6 +1,7 @@
 """LLM & embedding client wrappers (Gemini SDK + OpenAI-compatible / Spark HTTP API)."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import re
@@ -20,6 +21,79 @@ log = logging.getLogger(__name__)
 
 _RETRY_HINT = re.compile(r"retry(?:\s+in|Delay\W+)\s*([\d.]+)\s*s", re.IGNORECASE)
 _RETRYABLE_HTTP_CODES = (429, 500, 502, 503, 504)
+_BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"']+", re.IGNORECASE)
+_KEY_PATTERN_RE = re.compile(r"\b(?:AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,})\b")
+_BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain", "metadata.google.internal"}
+
+
+def redact_secrets(text: str, *extra_secrets: str) -> str:
+    """Scrub API keys and Bearer tokens from error/log strings."""
+    out = str(text)
+    for secret in extra_secrets:
+        if secret:
+            out = out.replace(secret, "[REDACTED]")
+    out = _BEARER_RE.sub(r"\1[REDACTED]", out)
+    out = _KEY_PATTERN_RE.sub("[REDACTED]", out)
+    return out
+
+
+def validate_base_url(url: str, *, allow_private: bool = False) -> str:
+    """Validate an HTTP(S) base URL and guard against SSRF / embedded credentials."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"Invalid spark_base_url '{url}': must use http:// or https://.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid spark_base_url: embedded credentials in URL are not allowed.")
+
+    host = parsed.hostname.lower().rstrip(".")
+    if not allow_private:
+        if host in _BLOCKED_HOSTNAMES or host.endswith(".internal"):
+            raise ValueError(
+                f"Blocked private/metadata host '{host}' in spark_base_url. "
+                "Set SPARK_ALLOW_PRIVATE_URLS=true to explicitly allow local endpoints."
+            )
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is not None and (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ValueError(
+                f"Blocked non-public IP '{host}' in spark_base_url. "
+                "Set SPARK_ALLOW_PRIVATE_URLS=true to explicitly allow local endpoints."
+            )
+    return url.rstrip("/")
+
+
+def _normalize_embeddings(chunks: list[np.ndarray], dim: int) -> np.ndarray:
+    if not chunks:
+        return np.zeros((0, dim), dtype=np.float32)
+    arr = chunks[0] if len(chunks) == 1 else np.vstack(chunks)
+    arr = np.asarray(arr, dtype=np.float32)
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return arr / norms  # truncated MRL embeddings must be re-normalised
+
+
+def _read_bounded(resp, max_bytes: int) -> bytes:
+    """Read an HTTP response up to max_bytes to guard against unbounded payloads."""
+    try:
+        raw = resp.read(max_bytes + 1)
+    except TypeError:
+        raw = resp.read()
+    if isinstance(raw, str):
+        raw_bytes = raw.encode("utf-8")
+    else:
+        raw_bytes = bytes(raw)
+    if max_bytes > 0 and len(raw_bytes) > max_bytes:
+        raise ValueError(f"HTTP response exceeded max_response_bytes ({max_bytes} bytes).")
+    return raw_bytes
 
 
 class GeminiClient:
@@ -68,7 +142,7 @@ class GeminiClient:
         if not texts:
             return np.zeros((0, self.dim), dtype=np.float32)
 
-        vectors: list[list[float]] = []
+        batch_arrays: list[np.ndarray] = []
         bs = self.s.embed_batch_size
         for i in range(0, len(texts), bs):
             batch = texts[i : i + bs]
@@ -85,14 +159,11 @@ class GeminiClient:
                 )
             )
             self._last_embed_call = time.monotonic()
-            vectors.extend(e.values for e in resp.embeddings)
+            batch_arrays.append(np.asarray([e.values for e in resp.embeddings], dtype=np.float32))
             if progress:
                 progress(min(i + bs, len(texts)), len(texts))
 
-        arr = np.asarray(vectors, dtype=np.float32)
-        norms = np.linalg.norm(arr, axis=1, keepdims=True)
-        norms[norms == 0] = 1.0
-        return arr / norms  # truncated MRL embeddings must be re-normalised
+        return _normalize_embeddings(batch_arrays, self.dim)
 
     # ------------------------------------------------------------------ generation
     def _gen_config(self, system: Optional[str], temperature: float):
@@ -138,14 +209,12 @@ class OpenAICompatibleClient:
             raise ValueError(
                 "SPARK_API_KEY (or OPENAI_API_KEY) is missing. Put it in .env or enter it in the UI."
             )
-        parsed = urllib.parse.urlparse(settings.spark_base_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(
-                f"Invalid spark_base_url '{settings.spark_base_url}': must use http:// or https://."
-            )
         self.s = settings
         self.dim = settings.embed_dim
-        self.base_url = settings.spark_base_url.rstrip("/")
+        self.base_url = validate_base_url(
+            settings.spark_base_url,
+            allow_private=getattr(settings, "allow_private_urls", False),
+        )
         self._last_embed_call = 0.0
         self._gemini_embedder: Optional[GeminiClient] = None
 
@@ -177,9 +246,9 @@ class OpenAICompatibleClient:
             req = self._build_request(endpoint, payload)
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
-                    raw = resp.read()
-                    text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
-                    return json.loads(text)
+                    max_bytes = getattr(self.s, "max_response_bytes", 16 * 1024 * 1024)
+                    raw = _read_bounded(resp, max_bytes)
+                    return json.loads(raw.decode("utf-8"))
             except urllib.error.HTTPError as e:
                 if e.code not in _RETRYABLE_HTTP_CODES or attempt == attempts - 1:
                     raise
@@ -219,7 +288,7 @@ class OpenAICompatibleClient:
             return np.zeros((0, self.dim), dtype=np.float32)
 
         if self.s.spark_embed_model:
-            vectors: list[list[float]] = []
+            batch_arrays: list[np.ndarray] = []
             bs = self.s.embed_batch_size
             for i in range(0, len(texts), bs):
                 batch = texts[i : i + bs]
@@ -247,15 +316,12 @@ class OpenAICompatibleClient:
                         raise ValueError(
                             f"Embedding dimension {len(vec)} is smaller than configured embed_dim={self.dim}."
                         )
-                    vectors.append(vec[: self.dim])
+                batch_arrays.append(np.asarray([vec[: self.dim] for vec in batch_vecs], dtype=np.float32))
 
                 if progress:
                     progress(min(i + bs, len(texts)), len(texts))
 
-            arr = np.asarray(vectors, dtype=np.float32)
-            norms = np.linalg.norm(arr, axis=1, keepdims=True)
-            norms[norms == 0] = 1.0
-            return arr / norms
+            return _normalize_embeddings(batch_arrays, self.dim)
 
         if self.s.api_key:
             if self._gemini_embedder is None:
@@ -308,9 +374,9 @@ class OpenAICompatibleClient:
                     headers = getattr(resp, "headers", None)
                     ctype = ((headers.get("Content-Type") if headers is not None else "") or "").lower()
                     if "application/json" in ctype:
-                        raw = resp.read()
-                        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
-                        data = json.loads(text)
+                        max_bytes = getattr(self.s, "max_response_bytes", 16 * 1024 * 1024)
+                        raw = _read_bounded(resp, max_bytes)
+                        data = json.loads(raw.decode("utf-8"))
                         choices = data.get("choices") or []
                         if choices:
                             content = (choices[0].get("message") or {}).get("content")

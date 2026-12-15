@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Optional, Sequence
@@ -120,7 +121,11 @@ class IngestionPipeline:
         params = _chunk_params_for(active_strategy, self.s, chunker_overrides)
 
         progress("Reading file", 0.02)
-        segments = load_file(path)
+        segments = load_file(
+            path,
+            max_file_bytes=self.s.max_file_bytes,
+            max_pdf_pages=self.s.max_pdf_pages,
+        )
 
         pieces: list[dict] = []
         for i, seg in enumerate(segments):
@@ -184,7 +189,11 @@ class IngestionPipeline:
             embed_fn=embed_fn,
             **chunker_overrides,
         )
-        segments = load_file(Path(path))
+        segments = load_file(
+            Path(path),
+            max_file_bytes=self.s.max_file_bytes,
+            max_pdf_pages=self.s.max_pdf_pages,
+        )
         pieces: list[dict] = []
         for seg in segments:
             for text in chunker.split(seg.text):
@@ -210,7 +219,11 @@ class IngestionPipeline:
             if self.client is not None
             else None
         )
-        segments = load_file(Path(path))
+        segments = load_file(
+            Path(path),
+            max_file_bytes=self.s.max_file_bytes,
+            max_pdf_pages=self.s.max_pdf_pages,
+        )
         if not segments:
             return compare_strategies(
                 "",
@@ -233,6 +246,35 @@ class IngestionPipeline:
                 collected.setdefault(strat_key, []).extend(st.chunks)
 
         return {strat_key: chunk_stats(chunks, strat_key) for strat_key, chunks in collected.items()}
+
+    def ingest_paths(
+        self,
+        paths: Sequence[str | Path],
+        *,
+        force: bool = False,
+        strategy: Optional[str] = None,
+        dry_run: bool = False,
+        progress: Optional[Callable[[Path, str, float], None]] = None,
+        **chunker_overrides,
+    ) -> list[IngestResult]:
+        """Ingest multiple paths, batching FAISS disk persistence once at the end."""
+        ctx = self.store.batch() if (not dry_run and self.store is not None) else nullcontext()
+        results: list[IngestResult] = []
+        with ctx:
+            for raw_path in paths:
+                p = Path(raw_path)
+                cb = (lambda stage, frac, cur=p: progress(cur, stage, frac)) if progress else None
+                results.append(
+                    self.ingest_path(
+                        p,
+                        force=force,
+                        progress=cb,
+                        strategy=strategy,
+                        dry_run=dry_run,
+                        **chunker_overrides,
+                    )
+                )
+        return results
 
 
 # ============================================================================ question answering

@@ -27,9 +27,13 @@ class Settings:
     spark_base_url: str = "https://spark-api-open.xf-yun.com/v1"
     spark_model: str = "lite"
     spark_embed_model: str = ""
+    allow_private_urls: bool = False
+    max_response_bytes: int = 16 * 1024 * 1024  # 16 MiB cap on HTTP responses
 
-    # --- Storage ---
+    # --- Storage & safety limits ---
     data_dir: Path = BASE_DIR / "data"
+    max_file_bytes: int = 50 * 1024 * 1024      # 50 MiB cap per ingested file
+    max_pdf_pages: int = 1000                   # page limit to avoid PDF DoS
 
     # --- Chunking ---
     chunk_strategy: str = "semantic"
@@ -92,7 +96,11 @@ class Settings:
             spark_base_url=os.getenv("SPARK_BASE_URL") or os.getenv("OPENAI_BASE_URL") or cls.spark_base_url,
             spark_model=os.getenv("SPARK_MODEL") or os.getenv("OPENAI_MODEL") or cls.spark_model,
             spark_embed_model=os.getenv("SPARK_EMBED_MODEL") or cls.spark_embed_model,
+            allow_private_urls=(os.getenv("SPARK_ALLOW_PRIVATE_URLS", "").strip().lower() in ("1", "true", "yes")),
+            max_response_bytes=int(os.getenv("MAX_RESPONSE_BYTES") or cls.max_response_bytes),
             data_dir=data_dir,
+            max_file_bytes=int(os.getenv("MAX_FILE_BYTES") or cls.max_file_bytes),
+            max_pdf_pages=int(os.getenv("MAX_PDF_PAGES") or cls.max_pdf_pages),
             chunk_strategy=(os.getenv("CHUNK_STRATEGY") or cls.chunk_strategy).strip().lower(),
             chunk_size=int(os.getenv("CHUNK_SIZE") or cls.chunk_size),
             chunk_overlap=int(os.getenv("CHUNK_OVERLAP") or cls.chunk_overlap),
