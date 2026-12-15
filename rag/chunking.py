@@ -246,11 +246,13 @@ class SentenceChunker(BaseChunker):
         i = 0
         while i < len(sentences):
             group: list[str] = []
+            cur_len = 0
             for s in sentences[i : i + self.sentences_per_chunk]:
-                candidate = " ".join(group + [s])
-                if group and len(candidate) > self.max_chunk_chars:
+                added_len = len(s) + (1 if group else 0)
+                if group and cur_len + added_len > self.max_chunk_chars:
                     break
                 group.append(s)
+                cur_len += added_len
             chunks.append(" ".join(group))
             if i + len(group) >= len(sentences):
                 break
@@ -465,15 +467,19 @@ class SemanticChunker(BaseChunker):
         return groups
 
     def _enforce_sizes(self, groups: list[list[str]]) -> list[list[str]]:
-        # 1) split oversized groups
+        # 1) split oversized groups in O(n) using running char length
         sized: list[list[str]] = []
         for g in groups:
             cur: list[str] = []
+            cur_len = 0
             for s in g:
-                if cur and _chars(cur + [s]) > self.max_chars:
+                added_len = len(s) + (1 if cur else 0)
+                if cur and cur_len + added_len > self.max_chars:
                     sized.append(cur)
                     cur = []
+                    cur_len = 0
                 cur.append(s)
+                cur_len += len(s) + (1 if len(cur) > 1 else 0)
             if cur:
                 sized.append(cur)
 

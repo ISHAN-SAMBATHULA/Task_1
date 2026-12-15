@@ -21,21 +21,24 @@ def main() -> int:
     args = ap.parse_args()
 
     s = Settings.from_env()
-    store = VectorStore(s.index_dir, s.embed_dim)
-    rag = RAGPipeline(store, create_client(s), s)
+    needs_client = (not args.retrieve_only) or (args.alpha > 0)
+    client = create_client(s) if needs_client else None
 
-    hits = rag.retrieve(args.question, top_k=args.top_k, alpha=args.alpha, fusion=args.fusion)
-    if not args.retrieve_only:
-        print("\n--- Answer ---")
-        for piece in rag.stream_answer(args.question, hits):
-            print(piece, end="", flush=True)
-        print()
+    with VectorStore(s.index_dir, s.embed_dim) as store:
+        rag = RAGPipeline(store, client, s)
 
-    print("\n--- Sources ---")
-    for i, h in enumerate(hits, 1):
-        page = f" p.{h.chunk.page}" if h.chunk.page else ""
-        print(f"[{i}] {h.chunk.doc_name}{page}  score={h.score:.4f}  dense#{h.dense_rank}  bm25#{h.bm25_rank}")
-        print(f"    {h.chunk.text[:200].replace(chr(10), ' ')}...")
+        hits = rag.retrieve(args.question, top_k=args.top_k, alpha=args.alpha, fusion=args.fusion)
+        if not args.retrieve_only:
+            print("\n--- Answer ---")
+            for piece in rag.stream_answer(args.question, hits):
+                print(piece, end="", flush=True)
+            print()
+
+        print("\n--- Sources ---")
+        for i, h in enumerate(hits, 1):
+            page = f" p.{h.chunk.page}" if h.chunk.page else ""
+            print(f"[{i}] {h.chunk.doc_name}{page}  score={h.score:.4f}  dense#{h.dense_rank}  bm25#{h.bm25_rank}")
+            print(f"    {h.chunk.text[:200].replace(chr(10), ' ')}...")
     return 0
 
 

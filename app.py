@@ -175,7 +175,7 @@ with st.sidebar:
                 cfg.spark_embed_model,
             )
         except ValueError as e:
-            client_error = str(e)
+            client_error = redact_secrets(str(e), api_key, spark_api_key)
 
     embed_client = client
     if embed_client is None and cfg.has_embedding_key() and cfg.api_key:

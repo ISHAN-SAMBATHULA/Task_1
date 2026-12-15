@@ -246,6 +246,12 @@ class OpenAICompatibleClient:
             req = self._build_request(endpoint, payload)
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
+                    final_url = resp.geturl() if hasattr(resp, "geturl") else None
+                    if isinstance(final_url, str) and final_url.startswith(("http://", "https://")):
+                        validate_base_url(
+                            final_url,
+                            allow_private=getattr(self.s, "allow_private_urls", False),
+                        )
                     max_bytes = getattr(self.s, "max_response_bytes", 16 * 1024 * 1024)
                     raw = _read_bounded(resp, max_bytes)
                     return json.loads(raw.decode("utf-8"))
@@ -371,6 +377,12 @@ class OpenAICompatibleClient:
             req = self._build_request("/chat/completions", payload)
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
+                    final_url = resp.geturl() if hasattr(resp, "geturl") else None
+                    if isinstance(final_url, str) and final_url.startswith(("http://", "https://")):
+                        validate_base_url(
+                            final_url,
+                            allow_private=getattr(self.s, "allow_private_urls", False),
+                        )
                     headers = getattr(resp, "headers", None)
                     ctype = ((headers.get("Content-Type") if headers is not None else "") or "").lower()
                     if "application/json" in ctype:
